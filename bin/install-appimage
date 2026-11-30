@@ -166,6 +166,12 @@ EXTRACTED_COMMENT=""
 
 extract_from_appimage() {
   local appimage="$1" name="$2" extract_icon="$3"
+  local type_magic
+  type_magic=$(od -An -tx1 -j8 -N3 "$appimage" 2>/dev/null | tr -d ' \n')
+  if [[ "$type_magic" != "414902" ]]; then
+    EXTRACTED_WMCLASS="$name"
+    return 0
+  fi
   local tmpdir; tmpdir=$(mktemp -d)
   local scalable_dir; scalable_dir=$(get_scalable_icon_dir)
 
@@ -390,6 +396,28 @@ fi
 
 info "Installing ${BOLD}${APP_NAME}${RESET}…"
 
+verify_appimage() {
+  local img="$1"
+  local elf_magic type_magic
+  elf_magic=$(od -An -tx1 -N4 "$img" 2>/dev/null | tr -d ' \n')
+  if [[ "$elf_magic" != "7f454c46" ]]; then
+    warn "File is not an executable ELF AppImage."
+    return 1
+  fi
+  type_magic=$(od -An -tx1 -j8 -N3 "$img" 2>/dev/null | tr -d ' \n')
+  if [[ "$type_magic" == "414902" ]]; then
+    local tmpdir; tmpdir=$(mktemp -d)
+    local out rc=0
+    out=$(cd "$tmpdir" && "$img" --appimage-extract '.DirIcon' 2>&1) || rc=$?
+    rm -rf "$tmpdir"
+    if [[ $rc -ne 0 ]] || [[ "$out" == *"sqfs_traverse_open error"* ]] || [[ "$out" == *"Failed to extract AppImage"* ]]; then
+      warn "AppImage integrity check failed: ${out:-exit code $rc}"
+      return 1
+    fi
+  fi
+  return 0
+}
+
 # ── Create dirs & Copy AppImage (atomic replace avoids ETXTBSY if running) ───
 mkdir -p "$INSTALL_DIR" "$BIN_DIR" "$DESKTOP_DIR" "$ICON_DIR"
 
@@ -397,11 +425,14 @@ if [[ "$(readlink -f "$APPIMAGE_FILE")" != "$(readlink -f "$DEST" 2>/dev/null ||
   tmp_dest=$(mktemp "${INSTALL_DIR}/.tmp.XXXXXX")
   trap 'rm -f "${tmp_dest:-}"' EXIT
   cp "$APPIMAGE_FILE" "$tmp_dest"
-  chmod +x "$tmp_dest"
+  chmod 755 "$tmp_dest"
+  if ! verify_appimage "$tmp_dest"; then
+    error "Invalid or corrupted AppImage: $APPIMAGE_FILE"
+  fi
   mv -f "$tmp_dest" "$DEST"
   trap - EXIT
 else
-  chmod +x "$DEST"
+  chmod 755 "$DEST"
 fi
 success "AppImage copied → $DEST"
 
