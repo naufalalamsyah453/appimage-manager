@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# update-appimage - Update an installed AppImage to its latest version
-# Usage: update-appimage [app-name] [--all]
+# update-appimage - Update an installed AppImage from a local file, URL, or embedded updater
+# Usage: update-appimage [app-name|file.AppImage] [options]
 # Part of appimage-manager — https://github.com/naufalalamsyah453/appimage-manager
 
 set -euo pipefail
 
 # ── Colors ──────────────────────────────────────────────────────────────────
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
-CYAN='\033[0;36m'; BOLD='\033[1m'; RESET='\033[0m'
+CYAN='\033[0;36m'; BOLD='\033[1m'; DIM='\033[2m'; RESET='\033[0m'
 
 # ── Defaults ─────────────────────────────────────────────────────────────────
 INSTALL_DIR="${APPIMAGE_INSTALL_DIR:-$HOME/.local/share/appimages}"
@@ -23,36 +23,437 @@ error()   { echo -e "${RED}[error]${RESET} $*" >&2; exit 1; }
 
 usage() {
   cat <<EOF
-${BOLD}update-appimage${RESET} — Update installed AppImages using appimageupdatetool or a URL
+${BOLD}update-appimage${RESET} — Update installed AppImages via drag & drop file, URL, or appimageupdatetool
 
 ${BOLD}Usage:${RESET}
-  update-appimage <app-name>              Update specific app (uses embedded update info)
-  update-appimage --all                   Update all installed AppImages
-  update-appimage <app-name> --url <url>  Replace AppImage from a direct download URL
+  update-appimage                              Interactive mode (drag & drop file or pick app)
+  update-appimage <file.AppImage>              Update matching installed app from local file
+  update-appimage <app-name> <file.AppImage>   Update specific app from local file
+  update-appimage <app-name>                   Update specific app (uses embedded update info)
+  update-appimage <app-name> --url <url>       Replace AppImage from a direct download URL
+  update-appimage --all                        Update all installed AppImages (embedded info)
 
 ${BOLD}Options:${RESET}
   -a, --all            Update all installed AppImages
+  -f, --file <path>    Local replacement .AppImage file
+  -n, --name <name>    Target installed app name
   -u, --url <url>      Download replacement from this URL
   -b, --backup         Keep a .bak backup of the previous version
+  -y, --yes            Skip confirmation prompts
   -h, --help           Show this help
-
-${BOLD}Requirements:${RESET}
-  For embedded updates: appimageupdatetool must be installed (or in PATH)
-  For URL updates: curl or wget
 
 ${BOLD}Environment Variables:${RESET}
   APPIMAGE_INSTALL_DIR  Where AppImages are stored  (default: ~/.local/share/appimages)
   APPIMAGE_BIN_DIR      Where symlinks are created  (default: ~/.local/bin)
+  APPIMAGE_DESKTOP_DIR  Where .desktop files go     (default: ~/.local/share/applications)
+  APPIMAGE_ICON_DIR     Where icons are placed      (default: ~/.local/share/icons/hicolor/256x256/apps)
 EOF
 }
 
-# ── Check update tool ─────────────────────────────────────────────────────────
+urldecode() {
+  local s="$1" out="" i=0 len=${#1} c hex
+  while (( i < len )); do
+    c="${s:i:1}"
+    if [[ "$c" == "%" && $((i + 2)) -lt len ]]; then
+      hex="${s:i+1:2}"
+      if [[ "$hex" =~ ^[0-9A-Fa-f]{2}$ ]]; then
+        printf -v c "\\x$hex"
+        out+="$c"
+        i=$((i + 3))
+        continue
+      fi
+    fi
+    out+="$c"
+    i=$((i + 1))
+  done
+  printf '%s' "$out"
+}
+
+normalize_dropped_path() {
+  local p="$1"
+  p="${p//$'\r'/}"
+  p="${p//$'\n'/}"
+  p=$(printf '%s' "$p" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+
+  if [[ ( "$p" == \'*\' && ${#p} -ge 2 ) ]]; then
+    p="${p:1:${#p}-2}"
+    p="${p//\'\\\'\'/\'}"
+  elif [[ ( "$p" == \"*\" && ${#p} -ge 2 ) ]]; then
+    p="${p:1:${#p}-2}"
+  fi
+
+  p=$(printf '%s' "$p" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+
+  if [[ "$p" == file://localhost/* ]]; then
+    p="/${p#file://localhost/}"
+    p=$(urldecode "$p")
+  elif [[ "$p" == file://* ]]; then
+    p="${p#file://}"
+    p=$(urldecode "$p")
+  fi
+
+  if [[ "$p" == "~/"* ]]; then
+    p="${HOME}/${p#\~/}"
+  fi
+
+  if [[ ! -e "$p" && "$p" == *\\* ]]; then
+    local unescaped
+    unescaped=$(printf '%s' "$p" | sed -E 's/\\(.)/\1/g')
+    if [[ -e "$unescaped" ]]; then
+      p="$unescaped"
+    fi
+  fi
+
+  printf '%s' "$p"
+}
+
+derive_short_name() {
+  local filename="$1"
+  local base short
+  base=$(basename "$filename")
+  base=$(printf '%s' "$base" | sed -E 's/\.[Aa][Pp][Pp][Ii][Mm][Aa][Gg][Ee]$//')
+  short=$(printf '%s' "$base" | sed -E 's/^[^A-Za-z0-9]+//; s/[^A-Za-z0-9].*$//' | tr '[:upper:]' '[:lower:]')
+  if [[ -z "$short" ]]; then
+    short=$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]' | sed -E 's/[_ ]+/-/g; s/[^a-z0-9-]+//g; s/^-+//; s/-+$//')
+  fi
+  printf '%s' "$short"
+}
+
+normalize_name() {
+  printf '%s' "$1" \
+    | tr '[:upper:]' '[:lower:]' \
+    | sed -E 's/[_ ]+/-/g; s/[^a-z0-9-]+//g; s/^-+//; s/-+$//'
+}
+
+is_appimage_input() {
+  local raw="$1"
+  local cleaned
+  cleaned=$(normalize_dropped_path "$raw")
+  [[ -f "$cleaned" ]] && return 0
+  [[ "${cleaned,,}" == *.appimage ]] && return 0
+  [[ "$raw" == file://* || "$cleaned" == /* || "$cleaned" == ./* || "$cleaned" == ../* || "$cleaned" == "~/"* ]] && return 0
+  return 1
+}
+
+get_installed_apps() {
+  INSTALLED_APPS=()
+  [[ -d "$INSTALL_DIR" ]] || return 0
+  local f name
+  for f in "$INSTALL_DIR"/*.AppImage "$INSTALL_DIR"/*.appimage; do
+    [[ -f "$f" ]] || continue
+    name=$(basename "$f")
+    name="${name%.AppImage}"
+    name="${name%.appimage}"
+    INSTALLED_APPS+=("$name")
+  done
+}
+
+find_appimage_path() {
+  local app_name="$1"
+  for ext in AppImage appimage; do
+    if [[ -f "${INSTALL_DIR}/${app_name}.${ext}" ]]; then
+      echo "${INSTALL_DIR}/${app_name}.${ext}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Match an installed app name from a candidate string (exact or prefix match)
+resolve_installed_name() {
+  local query="$1"
+  get_installed_apps
+  [[ ${#INSTALLED_APPS[@]} -eq 0 ]] && return 1
+
+  # Exact match
+  for app in "${INSTALLED_APPS[@]}"; do
+    if [[ "${app,,}" == "${query,,}" ]]; then
+      echo "$app"
+      return 0
+    fi
+  done
+
+  # Prefix match (e.g. 'savage' matches 'savage-wind-0.7.0-beta.1-x86-64')
+  local matches=()
+  for app in "${INSTALLED_APPS[@]}"; do
+    if [[ "${app,,}" == "${query,,}"* ]]; then
+      matches+=("$app")
+    fi
+  done
+
+  if [[ ${#matches[@]} -eq 1 ]]; then
+    echo "${matches[0]}"
+    return 0
+  elif [[ ${#matches[@]} -gt 1 ]]; then
+    if [[ -t 0 ]]; then
+      echo -e "${YELLOW}Multiple installed apps match '${query}':${RESET}" >&2
+      local i=1
+      for m in "${matches[@]}"; do
+        echo "  $i) $m" >&2
+        i=$((i + 1))
+      done
+      read -r -p "Select number: " choice </dev/tty
+      if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#matches[@]} )); then
+        echo "${matches[$((choice - 1))]}"
+        return 0
+      fi
+    fi
+    return 2
+  fi
+
+  return 1
+}
+
+get_scalable_icon_dir() {
+  if [[ "$ICON_DIR" =~ ^(.+)/[0-9]+x[0-9]+/apps/?$ ]]; then
+    echo "${BASH_REMATCH[1]}/scalable/apps"
+  else
+    echo "$ICON_DIR"
+  fi
+}
+
+detect_icon_ext() {
+  local file="$1"
+  local lower="${file,,}"
+  if [[ "$lower" == *.svg || "$lower" == *.svgz ]]; then
+    echo "svg"; return 0
+  elif [[ "$lower" == *.png ]]; then
+    echo "png"; return 0
+  elif [[ "$lower" == *.xpm ]]; then
+    echo "xpm"; return 0
+  fi
+  local head_text
+  head_text=$(head -c 256 "$file" 2>/dev/null | tr -d '\0' || true)
+  if [[ "$head_text" == *"<svg"* || "$head_text" == *"<?xml"* ]]; then
+    echo "svg"
+  else
+    echo "png"
+  fi
+}
+
+EXTRACTED_ICON=""
+EXTRACTED_WMCLASS=""
+EXTRACTED_CATEGORIES=""
+EXTRACTED_COMMENT=""
+
+extract_from_appimage() {
+  local appimage="$1" name="$2"
+  local tmpdir; tmpdir=$(mktemp -d)
+  local scalable_dir; scalable_dir=$(get_scalable_icon_dir)
+
+  EXTRACTED_ICON=""
+  EXTRACTED_WMCLASS=""
+  EXTRACTED_CATEGORIES=""
+  EXTRACTED_COMMENT=""
+
+  (
+    cd "$tmpdir"
+    "$appimage" --appimage-extract '*.desktop' >/dev/null 2>&1 || true
+    "$appimage" --appimage-extract 'usr/share/applications/*.desktop' >/dev/null 2>&1 || true
+    "$appimage" --appimage-extract '.DirIcon' >/dev/null 2>&1 || true
+    "$appimage" --appimage-extract '*.png' >/dev/null 2>&1 || true
+    "$appimage" --appimage-extract '*.svg' >/dev/null 2>&1 || true
+    "$appimage" --appimage-extract 'usr/share/icons/*' >/dev/null 2>&1 || true
+    "$appimage" --appimage-extract 'usr/share/pixmaps/*' >/dev/null 2>&1 || true
+  )
+
+  local root="$tmpdir/squashfs-root"
+  local internal_desktop="" internal_wmclass="" internal_exec="" internal_icon="" internal_desktop_id=""
+
+  if [[ -d "$root" ]]; then
+    internal_desktop=$(find "$root" -maxdepth 1 -name '*.desktop' -type f 2>/dev/null | head -n 1 || true)
+    if [[ -z "$internal_desktop" ]]; then
+      internal_desktop=$(find "$root/usr/share/applications" -maxdepth 2 -name '*.desktop' -type f 2>/dev/null | head -n 1 || true)
+    fi
+
+    if [[ -n "$internal_desktop" && -f "$internal_desktop" ]]; then
+      internal_desktop_id=$(basename "$internal_desktop" .desktop)
+      local section
+      section=$(awk '
+        /^\[Desktop Entry\]/ { in_entry=1; next }
+        /^\[/ && in_entry { exit }
+        in_entry { print }
+      ' "$internal_desktop")
+
+      internal_wmclass=$(printf '%s\n' "$section" | sed -n 's/^StartupWMClass=//p' | head -n 1 | tr -d '\r')
+      internal_icon=$(printf '%s\n' "$section" | sed -n 's/^Icon=//p' | head -n 1 | tr -d '\r')
+      EXTRACTED_CATEGORIES=$(printf '%s\n' "$section" | sed -n 's/^Categories=//p' | head -n 1 | tr -d '\r')
+      EXTRACTED_COMMENT=$(printf '%s\n' "$section" | sed -n 's/^Comment=//p' | head -n 1 | tr -d '\r')
+
+      local raw_exec
+      raw_exec=$(printf '%s\n' "$section" | sed -n 's/^Exec=//p' | head -n 1 | tr -d '\r')
+      if [[ -n "$raw_exec" ]]; then
+        local cmd
+        cmd=$(printf '%s' "$raw_exec" | sed -E 's/^env[[:space:]]+([^[:space:]]+=[^[:space:]]+[[:space:]]+)*//' | awk '{print $1}')
+        cmd="${cmd//\"/}"
+        cmd="${cmd//\'/}"
+        internal_exec=$(basename "$cmd" 2>/dev/null || true)
+      fi
+    fi
+
+    if [[ -n "$internal_wmclass" ]]; then
+      EXTRACTED_WMCLASS="$internal_wmclass"
+    elif [[ -n "$internal_exec" && ! "${internal_exec,,}" =~ ^(apprun|env|sh|bash|python|python3)$ ]]; then
+      EXTRACTED_WMCLASS="$internal_exec"
+    elif [[ -n "$internal_desktop_id" && ! "${internal_desktop_id,,}" =~ ^(app|application|apprun)$ ]]; then
+      EXTRACTED_WMCLASS="$internal_desktop_id"
+    else
+      EXTRACTED_WMCLASS="$name"
+    fi
+
+    if [[ -L "$root/.DirIcon" && ! -e "$root/.DirIcon" ]]; then
+      local diricon_target
+      diricon_target=$(readlink "$root/.DirIcon" 2>/dev/null || true)
+      diricon_target="${diricon_target#./}"
+      if [[ -n "$diricon_target" ]]; then
+        (cd "$tmpdir" && "$appimage" --appimage-extract "$diricon_target" >/dev/null 2>&1 || true)
+      fi
+    fi
+
+    local icon_src=""
+    if [[ -n "$internal_icon" ]]; then
+      for ext in svg png xpm; do
+        [[ -f "$root/${internal_icon}.${ext}" ]] && { icon_src="$root/${internal_icon}.${ext}"; break; }
+      done
+      if [[ -z "$icon_src" && -d "$root/usr/share/icons" ]]; then
+        for size in scalable 512x512 256x256 128x128 64x64; do
+          for ext in svg png; do
+            local cand="$root/usr/share/icons/hicolor/$size/apps/${internal_icon}.${ext}"
+            [[ -f "$cand" ]] && { icon_src="$cand"; break 2; }
+          done
+        done
+      fi
+      if [[ -z "$icon_src" ]]; then
+        icon_src=$(find "$root" \( -name "${internal_icon}.svg" -o -name "${internal_icon}.png" \) \( -type f -o -type l \) 2>/dev/null | head -n 1 || true)
+      fi
+    fi
+
+    if [[ -z "$icon_src" && -e "$root/.DirIcon" ]]; then
+      icon_src=$(readlink -f "$root/.DirIcon" 2>/dev/null || echo "$root/.DirIcon")
+    fi
+
+    if [[ -z "$icon_src" ]]; then
+      icon_src=$(find "$root" -maxdepth 1 \( -name '*.png' -o -name '*.svg' \) \( -type f -o -type l \) 2>/dev/null | head -n 1 || true)
+    fi
+
+    if [[ -z "$icon_src" && -d "$root/usr/share" ]]; then
+      icon_src=$(find "$root/usr/share" \( -name '*.svg' -o -name '*.png' \) -type f 2>/dev/null | sort -r | head -n 1 || true)
+    fi
+
+    if [[ -n "$icon_src" && -f "$icon_src" ]]; then
+      local ext target_dir
+      ext=$(detect_icon_ext "$icon_src")
+      if [[ "$ext" == "svg" ]]; then
+        target_dir="$scalable_dir"
+      else
+        target_dir="$ICON_DIR"
+      fi
+      mkdir -p "$target_dir"
+      rm -f "${ICON_DIR}/${name}".{png,svg,xpm} "${scalable_dir}/${name}".{png,svg,xpm} 2>/dev/null || true
+      cp "$icon_src" "${target_dir}/${name}.${ext}"
+      EXTRACTED_ICON="${target_dir}/${name}.${ext}"
+    fi
+  fi
+
+  rm -rf "$tmpdir"
+}
+
+refresh_integration() {
+  local app_name="$1" appimage_path="$2" old_name="${3:-}"
+  mkdir -p "$BIN_DIR" "$DESKTOP_DIR" "$ICON_DIR"
+
+  # Refresh symlink
+  ln -sf "$appimage_path" "${BIN_DIR}/${app_name}"
+  success "Binary symlink  → ${BIN_DIR}/${app_name}"
+
+  # Remove old symlink/desktop/icon if migrating from an older long-named installation
+  if [[ -n "$old_name" && "$old_name" != "$app_name" ]]; then
+    [[ -L "${BIN_DIR}/${old_name}" ]] && rm -f "${BIN_DIR}/${old_name}"
+    local scalable_dir; scalable_dir=$(get_scalable_icon_dir)
+    rm -f "${ICON_DIR}/${old_name}".{png,svg,xpm} "${scalable_dir}/${old_name}".{png,svg,xpm} 2>/dev/null || true
+    if [[ -f "${DESKTOP_DIR}/${old_name}.desktop" && ! -f "${DESKTOP_DIR}/${app_name}.desktop" ]]; then
+      mv "${DESKTOP_DIR}/${old_name}.desktop" "${DESKTOP_DIR}/${app_name}.desktop"
+    elif [[ -f "${DESKTOP_DIR}/${old_name}.desktop" ]]; then
+      rm -f "${DESKTOP_DIR}/${old_name}.desktop"
+    fi
+  fi
+
+  # Extract updated icon & WMClass
+  extract_from_appimage "$appimage_path" "$app_name"
+  local icon_path="${EXTRACTED_ICON:-application-x-executable}"
+  local wm_class="${EXTRACTED_WMCLASS:-$app_name}"
+  local categories="${EXTRACTED_CATEGORIES:-Utility;}"
+  local comment="${EXTRACTED_COMMENT:-Installed via appimage-manager}"
+
+  if [[ -n "$EXTRACTED_ICON" ]]; then
+    success "Icon updated    → $EXTRACTED_ICON"
+  fi
+
+  local hicolor_root="${ICON_DIR%/*/apps}"
+  if [[ -d "$hicolor_root" ]] && command -v gtk-update-icon-cache &>/dev/null; then
+    gtk-update-icon-cache -f -t "$hicolor_root" >/dev/null 2>&1 || true
+  fi
+
+  local desktop_file="${DESKTOP_DIR}/${app_name}.desktop"
+  local display_name
+  display_name=$(printf '%s' "$app_name" | sed 's/-/ /g' | awk '{for(i=1;i<=NF;i++) $i=toupper(substr($i,1,1)) substr($i,2); print}')
+
+  local exec_cmd="$appimage_path"
+  [[ "$exec_cmd" == *" "* ]] && exec_cmd="\"${exec_cmd}\""
+
+  if [[ -f "$desktop_file" ]]; then
+    # Update existing .desktop cleanly (preserve custom Exec env prefixes if user added any)
+    local current_exec new_exec
+    current_exec=$(sed -n 's/^Exec=//p' "$desktop_file" | head -n 1)
+    if [[ -n "$current_exec" && "$current_exec" == env\ * ]]; then
+      local env_prefix
+      env_prefix=$(printf '%s' "$current_exec" | sed -E 's/(.*)[[:space:]]+[^[:space:]]+\.[Aa][Pp][Pp][Ii][Mm][Aa][Gg][Ee].*/\1/')
+      new_exec="${env_prefix} ${exec_cmd} %U"
+    else
+      new_exec="${exec_cmd} %U"
+    fi
+
+    # Rebuild key lines cleanly via awk
+    awk -v name="$display_name" -v exec="$new_exec" -v icon="$icon_path" -v wm="$wm_class" '
+      BEGIN { has_name=0; has_exec=0; has_icon=0; has_wm=0 }
+      /^Name=/ { print "Name=" name; has_name=1; next }
+      /^Exec=/ { print "Exec=" exec; has_exec=1; next }
+      /^Icon=/ { if (icon != "application-x-executable") { print "Icon=" icon } else { print }; has_icon=1; next }
+      /^StartupWMClass=/ { print "StartupWMClass=" wm; has_wm=1; next }
+      { print }
+      END {
+        if (!has_name) print "Name=" name
+        if (!has_exec) print "Exec=" exec
+        if (!has_icon && icon != "application-x-executable") print "Icon=" icon
+        if (!has_wm) print "StartupWMClass=" wm
+      }
+    ' "$desktop_file" > "${desktop_file}.tmp" && mv "${desktop_file}.tmp" "$desktop_file"
+    chmod +x "$desktop_file"
+  else
+    cat > "$desktop_file" <<EOF
+[Desktop Entry]
+Name=${display_name}
+Exec=${exec_cmd} %U
+Icon=${icon_path}
+Type=Application
+Categories=${categories}
+Comment=${comment}
+Terminal=false
+StartupNotify=true
+StartupWMClass=${wm_class}
+EOF
+    chmod +x "$desktop_file"
+  fi
+
+  command -v update-desktop-database &>/dev/null && \
+    update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
+  success ".desktop entry  → $desktop_file (WMClass: ${wm_class})"
+}
+
 find_update_tool() {
-  # 1. appimageupdatetool in PATH
   if command -v appimageupdatetool &>/dev/null; then
     echo "appimageupdatetool"; return 0
   fi
-  # 2. AppImageUpdate AppImage in INSTALL_DIR
   for f in "$INSTALL_DIR"/AppImageUpdate*.AppImage "$INSTALL_DIR"/appimageupdatetool*.AppImage; do
     [[ -x "$f" ]] && { echo "$f"; return 0; }
   done
@@ -70,22 +471,102 @@ download_file() {
   fi
 }
 
+update_from_local_file() {
+  local new_file="$1"
+  local target_override="${2:-}"
+
+  new_file=$(normalize_dropped_path "$new_file")
+  [[ -f "$new_file" ]] || error "File not found: $new_file"
+
+  local short_name target_name old_name=""
+  short_name=$(derive_short_name "$new_file")
+
+  if [[ -n "$target_override" ]]; then
+    target_override=$(normalize_name "$target_override")
+    if target_name=$(resolve_installed_name "$target_override"); then
+      :
+    else
+      error "Installed app not found: $target_override"
+    fi
+  else
+    if target_name=$(resolve_installed_name "$short_name"); then
+      :
+    else
+      local rc=$?
+      if [[ $rc -eq 2 ]]; then
+        error "Ambiguous match for '${short_name}'. Specify app name: update-appimage <app-name> <file.AppImage>"
+      fi
+      if [[ -t 0 ]] && ! $AUTO_YES; then
+        warn "No installed app matching '${short_name}' found."
+        read -r -p "Install '${short_name}' as a new app? [Y/n] " reply
+        if [[ -z "$reply" || "${reply,,}" =~ ^y(es)?$ ]]; then
+          if command -v install-appimage &>/dev/null; then
+            exec install-appimage "$new_file" --name "$short_name" -y
+          else
+            local script_dir
+            script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+            exec "${script_dir}/install-appimage" "$new_file" --name "$short_name" -y
+          fi
+        fi
+        info "Aborted."
+        exit 0
+      else
+        error "No installed app matching '${short_name}'. Install it first with: install-appimage \"$new_file\""
+      fi
+    fi
+  fi
+
+  local old_appimage_path
+  old_appimage_path=$(find_appimage_path "$target_name") || error "AppImage missing for $target_name"
+
+  # If old installation used a long versioned name (e.g. savage-wind-0.7.0-...), migrate cleanly to short front name
+  local final_name="$target_name"
+  if [[ -z "$target_override" && "$target_name" != "$short_name" ]]; then
+    old_name="$target_name"
+    final_name="$short_name"
+    info "Migrating '${old_name}' → '${final_name}'…"
+  else
+    info "Updating ${BOLD}${final_name}${RESET} from $(basename "$new_file")…"
+  fi
+
+  local dest_appimage="${INSTALL_DIR}/${final_name}.AppImage"
+
+  if $DO_BACKUP; then
+    cp "$old_appimage_path" "${old_appimage_path}.bak"
+    info "Backup saved    → ${old_appimage_path}.bak"
+  fi
+
+  # Avoid error if source and dest are the exact same file
+  if [[ "$(readlink -f "$new_file")" != "$(readlink -f "$dest_appimage" 2>/dev/null || true)" ]]; then
+    cp "$new_file" "$dest_appimage"
+  fi
+  chmod +x "$dest_appimage"
+
+  if [[ -n "$old_name" && "$old_appimage_path" != "$dest_appimage" ]]; then
+    rm -f "$old_appimage_path"
+  fi
+
+  success "Updated         → $dest_appimage"
+  refresh_integration "$final_name" "$dest_appimage" "$old_name"
+}
+
 update_one() {
   local app_name="$1"
   local url_override="${2:-}"
 
-  # Locate AppImage
-  local appimage_path=""
-  for ext in AppImage appimage; do
-    [[ -f "${INSTALL_DIR}/${app_name}.${ext}" ]] && \
-      appimage_path="${INSTALL_DIR}/${app_name}.${ext}" && break
-  done
-  [[ -z "$appimage_path" ]] && { warn "Not installed: $app_name"; return 1; }
+  local resolved
+  if ! resolved=$(resolve_installed_name "$app_name"); then
+    warn "Not installed: $app_name"
+    return 1
+  fi
+  app_name="$resolved"
+
+  local appimage_path
+  appimage_path=$(find_appimage_path "$app_name") || { warn "Not installed: $app_name"; return 1; }
 
   info "Updating ${BOLD}${app_name}${RESET}…"
 
   if [[ -n "$url_override" ]]; then
-    # ── URL-based update ──────────────────────────────────────────────────
     local tmpfile; tmpfile=$(mktemp --suffix=".AppImage")
     info "Downloading from $url_override"
     download_file "$url_override" "$tmpfile"
@@ -93,29 +574,29 @@ update_one() {
 
     if $DO_BACKUP; then
       cp "$appimage_path" "${appimage_path}.bak"
-      info "Backup saved → ${appimage_path}.bak"
+      info "Backup saved    → ${appimage_path}.bak"
     fi
 
     mv "$tmpfile" "$appimage_path"
     chmod +x "$appimage_path"
-    success "Updated → $appimage_path"
-
+    success "Updated         → $appimage_path"
+    refresh_integration "$app_name" "$appimage_path"
   else
-    # ── Embedded update (appimageupdatetool) ─────────────────────────────
     local tool
     if ! tool=$(find_update_tool); then
-      warn "appimageupdatetool not found. Skipping embedded update for $app_name."
-      warn "Install it: https://github.com/AppImageCommunity/AppImageUpdate/releases"
+      warn "appimageupdatetool not found. Cannot run embedded update for $app_name."
+      warn "Tip: Drag & drop the new .AppImage file: update-appimage /path/to/${app_name}.AppImage"
       return 1
     fi
 
     if $DO_BACKUP; then
       cp "$appimage_path" "${appimage_path}.bak"
-      info "Backup saved → ${appimage_path}.bak"
+      info "Backup saved    → ${appimage_path}.bak"
     fi
 
     if "$tool" "$appimage_path"; then
       success "Updated $app_name via embedded update info"
+      refresh_integration "$app_name" "$appimage_path"
     else
       local exit_code=$?
       if [[ $exit_code -eq 1 ]]; then
@@ -127,32 +608,55 @@ update_one() {
     fi
   fi
 
-  # ── Refresh symlink ───────────────────────────────────────────────────────
-  local symlink="${BIN_DIR}/${app_name}"
-  if [[ -L "$symlink" ]]; then
-    ln -sf "$appimage_path" "$symlink"
-    success "Symlink refreshed → $symlink"
-  fi
-
   return 0
 }
 
+run_update_all() {
+  get_installed_apps
+  if [[ ${#INSTALLED_APPS[@]} -eq 0 ]]; then
+    warn "No AppImages installed in $INSTALL_DIR"
+    exit 0
+  fi
+
+  local failed=0 updated=0
+  for name in "${INSTALLED_APPS[@]}"; do
+    if update_one "$name" ""; then
+      ((updated++)) || true
+    else
+      ((failed++)) || true
+    fi
+    echo ""
+  done
+
+  echo -e "${BOLD}Summary:${RESET} $updated updated, $failed failed."
+  [[ $failed -gt 0 ]] && exit 1 || exit 0
+}
+
 # ── Parse Args ───────────────────────────────────────────────────────────────
+ARG1=""
+ARG2=""
+FILE_OVERRIDE=""
 APP_NAME=""
 UPDATE_ALL=false
 URL_OVERRIDE=""
 DO_BACKUP=false
+AUTO_YES=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help)      usage; exit 0 ;;
     -a|--all)       UPDATE_ALL=true; shift ;;
-    -u|--url)       URL_OVERRIDE="$2"; shift 2 ;;
+    -f|--file)      [[ $# -ge 2 ]] || error "Missing value for $1"; FILE_OVERRIDE="$2"; shift 2 ;;
+    -n|--name)      [[ $# -ge 2 ]] || error "Missing value for $1"; APP_NAME="$2"; shift 2 ;;
+    -u|--url)       [[ $# -ge 2 ]] || error "Missing value for $1"; URL_OVERRIDE="$2"; shift 2 ;;
     -b|--backup)    DO_BACKUP=true; shift ;;
+    -y|--yes)       AUTO_YES=true; shift ;;
     -*)             error "Unknown option: $1" ;;
     *)
-      if [[ -z "$APP_NAME" ]]; then
-        APP_NAME="$1"; shift
+      if [[ -z "$ARG1" ]]; then
+        ARG1="$1"; shift
+      elif [[ -z "$ARG2" ]]; then
+        ARG2="$1"; shift
       else
         error "Unexpected argument: $1"
       fi
@@ -160,38 +664,101 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# ── Run ───────────────────────────────────────────────────────────────────────
+# ── Route Execution ──────────────────────────────────────────────────────────
 if $UPDATE_ALL; then
-  if [[ ! -d "$INSTALL_DIR" ]] || [[ -z "$(ls -A "$INSTALL_DIR" 2>/dev/null)" ]]; then
-    warn "No AppImages installed in $INSTALL_DIR"
-    exit 0
+  run_update_all
+
+elif [[ -n "$FILE_OVERRIDE" ]]; then
+  update_from_local_file "$FILE_OVERRIDE" "${APP_NAME:-$ARG1}"
+  echo ""
+  echo -e "${GREEN}${BOLD}✓ Done!${RESET}"
+
+elif [[ -n "$ARG1" && -n "$ARG2" ]]; then
+  # Both <app-name> and <file.AppImage> provided
+  if is_appimage_input "$ARG2"; then
+    update_from_local_file "$ARG2" "$ARG1"
+  elif is_appimage_input "$ARG1"; then
+    update_from_local_file "$ARG1" "$ARG2"
+  else
+    error "Expected a .AppImage file among arguments: '$ARG1' '$ARG2'"
   fi
+  echo ""
+  echo -e "${GREEN}${BOLD}✓ Done!${RESET}"
 
-  FAILED=0
-  UPDATED=0
-  for f in "$INSTALL_DIR"/*.AppImage "$INSTALL_DIR"/*.appimage; do
-    [[ -f "$f" ]] || continue
-    name=$(basename "$f")
-    name="${name%.AppImage}"
-    name="${name%.appimage}"
-    if update_one "$name" ""; then
-      ((UPDATED++)) || true
-    else
-      ((FAILED++)) || true
-    fi
-    echo ""
-  done
-
-  echo -e "${BOLD}Summary:${RESET} $UPDATED updated, $FAILED failed."
-  [[ $FAILED -gt 0 ]] && exit 1 || exit 0
+elif [[ -n "$ARG1" ]]; then
+  if is_appimage_input "$ARG1" && [[ -z "$URL_OVERRIDE" ]]; then
+    update_from_local_file "$ARG1" "$APP_NAME"
+  else
+    target=$(normalize_name "${APP_NAME:-$ARG1}")
+    update_one "$target" "$URL_OVERRIDE"
+  fi
+  echo ""
+  echo -e "${GREEN}${BOLD}✓ Done!${RESET}"
 
 elif [[ -n "$APP_NAME" ]]; then
-  APP_NAME=$(echo "$APP_NAME" | tr '[:upper:]' '[:lower:]' | tr ' _' '-')
+  APP_NAME=$(normalize_name "$APP_NAME")
   update_one "$APP_NAME" "$URL_OVERRIDE"
   echo ""
   echo -e "${GREEN}${BOLD}✓ Done!${RESET}"
 
 else
-  usage
-  exit 1
+  # ── Interactive Mode ───────────────────────────────────────────────────────
+  if [[ ! -t 0 ]]; then
+    usage
+    exit 1
+  fi
+
+  echo -e "${BOLD}update-appimage${RESET} ${DIM}— interactive mode${RESET}"
+  get_installed_apps
+  if [[ ${#INSTALLED_APPS[@]} -gt 0 ]]; then
+    echo ""
+    echo -e "${BOLD}Installed AppImages:${RESET}"
+    idx=1
+    for app in "${INSTALLED_APPS[@]}"; do
+      echo "  $idx) $app"
+      idx=$((idx + 1))
+    done
+  else
+    echo ""
+    warn "No AppImages currently installed in $INSTALL_DIR"
+  fi
+
+  echo ""
+  read -r -e -p "Drag & drop .AppImage file, or enter number/name (or 'all'): " raw_choice
+  [[ -z "${raw_choice// }" ]] && { info "Aborted."; exit 0; }
+
+  if [[ "${raw_choice,,}" == "all" || "${raw_choice,,}" == "a" ]]; then
+    run_update_all
+  elif is_appimage_input "$raw_choice"; then
+    update_from_local_file "$raw_choice"
+  elif [[ "$raw_choice" =~ ^[0-9]+$ ]]; then
+    if (( raw_choice < 1 || raw_choice > ${#INSTALLED_APPS[@]} )); then
+      error "Invalid selection: $raw_choice"
+    fi
+    selected="${INSTALLED_APPS[$((raw_choice - 1))]}"
+    echo ""
+    read -r -e -p "Drag & drop new .AppImage for '${selected}', paste URL, or Enter for embedded updater: " src_input
+    if [[ -z "${src_input// }" ]]; then
+      update_one "$selected" ""
+    elif [[ "$src_input" == http://* || "$src_input" == https://* ]]; then
+      update_one "$selected" "$src_input"
+    else
+      update_from_local_file "$src_input" "$selected"
+    fi
+  else
+    selected=$(normalize_name "$raw_choice")
+    resolved=$(resolve_installed_name "$selected") || error "Not installed: $selected"
+    echo ""
+    read -r -e -p "Drag & drop new .AppImage for '${resolved}', paste URL, or Enter for embedded updater: " src_input
+    if [[ -z "${src_input// }" ]]; then
+      update_one "$resolved" ""
+    elif [[ "$src_input" == http://* || "$src_input" == https://* ]]; then
+      update_one "$resolved" "$src_input"
+    else
+      update_from_local_file "$src_input" "$resolved"
+    fi
+  fi
+
+  echo ""
+  echo -e "${GREEN}${BOLD}✓ Done!${RESET}"
 fi

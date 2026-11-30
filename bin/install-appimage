@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # install-appimage - Install an AppImage to the system
-# Usage: install-appimage <path-to-file.AppImage> [--name <app-name>]
+# Usage: install-appimage [path-to-file.AppImage] [options]
 # Part of appimage-manager — https://github.com/naufalalamsyah453/appimage-manager
 
 set -euo pipefail
 
 # ── Colors ──────────────────────────────────────────────────────────────────
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
-CYAN='\033[0;36m'; BOLD='\033[1m'; RESET='\033[0m'
+CYAN='\033[0;36m'; BOLD='\033[1m'; DIM='\033[2m'; RESET='\033[0m'
 
 # ── Defaults ─────────────────────────────────────────────────────────────────
 INSTALL_DIR="${APPIMAGE_INSTALL_DIR:-$HOME/.local/share/appimages}"
@@ -26,13 +26,17 @@ usage() {
 ${BOLD}install-appimage${RESET} — Install an AppImage to the system
 
 ${BOLD}Usage:${RESET}
+  install-appimage                        Interactive mode (drag & drop .AppImage)
+  install-appimage <file.AppImage>        Install with short front-name & extracted metadata
   install-appimage <file.AppImage> [options]
 
 ${BOLD}Options:${RESET}
-  -n, --name <name>     Override the app name (default: filename without .AppImage)
+  -n, --name <name>     Override the app name (default: first word of AppImage filename)
   -i, --icon <path>     Path to a custom icon (png/svg)
+  -w, --wmclass <cls>   Override StartupWMClass in .desktop entry
   --no-desktop          Skip creating a .desktop entry
   --no-symlink          Skip creating a symlink in $BIN_DIR
+  -y, --yes             Overwrite without prompting if already installed
   -h, --help            Show this help
 
 ${BOLD}Environment Variables:${RESET}
@@ -43,40 +47,283 @@ ${BOLD}Environment Variables:${RESET}
 EOF
 }
 
-extract_icon_from_appimage() {
-  local appimage="$1" name="$2"
-  local tmpdir; tmpdir=$(mktemp -d)
-  info "Trying to extract icon from AppImage…"
-  # Mount AppImage (squashfs) in a subshell to suppress output
-  if "$appimage" --appimage-extract '*.png' > /dev/null 2>&1; then
-    local icon; icon=$(find squashfs-root -name '*.png' | head -1)
-    if [[ -n "$icon" ]]; then
-      cp "$icon" "$ICON_DIR/${name}.png"
-      rm -rf squashfs-root
-      rm -rf "$tmpdir"
-      echo "${ICON_DIR}/${name}.png"
-      return 0
+urldecode() {
+  local s="$1" out="" i=0 len=${#1} c hex
+  while (( i < len )); do
+    c="${s:i:1}"
+    if [[ "$c" == "%" && $((i + 2)) -lt len ]]; then
+      hex="${s:i+1:2}"
+      if [[ "$hex" =~ ^[0-9A-Fa-f]{2}$ ]]; then
+        printf -v c "\\x$hex"
+        out+="$c"
+        i=$((i + 3))
+        continue
+      fi
     fi
-    rm -rf squashfs-root
+    out+="$c"
+    i=$((i + 1))
+  done
+  printf '%s' "$out"
+}
+
+# Clean up paths from terminal drag-and-drop (quotes, file:// URIs, escaped spaces, trailing spaces)
+normalize_dropped_path() {
+  local p="$1"
+  p="${p//$'\r'/}"
+  p="${p//$'\n'/}"
+  # Trim leading/trailing whitespace
+  p=$(printf '%s' "$p" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+
+  # Strip matching outer quotes
+  if [[ ( "$p" == \'*\' && ${#p} -ge 2 ) ]]; then
+    p="${p:1:${#p}-2}"
+    p="${p//\'\\\'\'/\'}"
+  elif [[ ( "$p" == \"*\" && ${#p} -ge 2 ) ]]; then
+    p="${p:1:${#p}-2}"
   fi
+
+  p=$(printf '%s' "$p" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+
+  # Handle file:// URIs from file managers (Dolphin, Nautilus, Thunar, etc.)
+  if [[ "$p" == file://localhost/* ]]; then
+    p="/${p#file://localhost/}"
+    p=$(urldecode "$p")
+  elif [[ "$p" == file://* ]]; then
+    p="${p#file://}"
+    p=$(urldecode "$p")
+  fi
+
+  # Expand leading ~/
+  if [[ "$p" == "~/"* ]]; then
+    p="${HOME}/${p#\~/}"
+  fi
+
+  # If path does not exist and has backslash escapes (e.g. My\ App.AppImage), unescape them
+  if [[ ! -e "$p" && "$p" == *\\* ]]; then
+    local unescaped
+    unescaped=$(printf '%s' "$p" | sed -E 's/\\(.)/\1/g')
+    if [[ -e "$unescaped" ]]; then
+      p="$unescaped"
+    fi
+  fi
+
+  printf '%s' "$p"
+}
+
+# Derive 1 short front name from AppImage filename: e.g. Savage_Wind-0.7.0.AppImage -> savage
+derive_short_name() {
+  local filename="$1"
+  local base short
+  base=$(basename "$filename")
+  base=$(printf '%s' "$base" | sed -E 's/\.[Aa][Pp][Pp][Ii][Mm][Aa][Gg][Ee]$//')
+  short=$(printf '%s' "$base" | sed -E 's/^[^A-Za-z0-9]+//; s/[^A-Za-z0-9].*$//' | tr '[:upper:]' '[:lower:]')
+  if [[ -z "$short" ]]; then
+    short=$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]' | sed -E 's/[_ ]+/-/g; s/[^a-z0-9-]+//g; s/^-+//; s/-+$//')
+  fi
+  printf '%s' "$short"
+}
+
+normalize_custom_name() {
+  printf '%s' "$1" \
+    | tr '[:upper:]' '[:lower:]' \
+    | sed -E 's/[_ ]+/-/g; s/[^a-z0-9-]+//g; s/^-+//; s/-+$//'
+}
+
+# Resolve target directory for SVG vs raster icons
+get_scalable_icon_dir() {
+  if [[ "$ICON_DIR" =~ ^(.+)/[0-9]+x[0-9]+/apps/?$ ]]; then
+    echo "${BASH_REMATCH[1]}/scalable/apps"
+  else
+    echo "$ICON_DIR"
+  fi
+}
+
+detect_icon_ext() {
+  local file="$1"
+  local lower="${file,,}"
+  if [[ "$lower" == *.svg || "$lower" == *.svgz ]]; then
+    echo "svg"; return 0
+  elif [[ "$lower" == *.png ]]; then
+    echo "png"; return 0
+  elif [[ "$lower" == *.xpm ]]; then
+    echo "xpm"; return 0
+  fi
+  # Inspect file header (important for extensionless .DirIcon)
+  local head_text
+  head_text=$(head -c 256 "$file" 2>/dev/null | tr -d '\0' || true)
+  if [[ "$head_text" == *"<svg"* || "$head_text" == *"<?xml"* ]]; then
+    echo "svg"
+  else
+    echo "png"
+  fi
+}
+
+# Globals populated by extract_from_appimage
+EXTRACTED_ICON=""
+EXTRACTED_WMCLASS=""
+EXTRACTED_CATEGORIES=""
+EXTRACTED_COMMENT=""
+
+extract_from_appimage() {
+  local appimage="$1" name="$2" extract_icon="$3"
+  local tmpdir; tmpdir=$(mktemp -d)
+  local scalable_dir; scalable_dir=$(get_scalable_icon_dir)
+
+  info "Extracting metadata & icon from AppImage…"
+
+  # Extract only metadata/icons in a temporary directory
+  (
+    cd "$tmpdir"
+    "$appimage" --appimage-extract '*.desktop' >/dev/null 2>&1 || true
+    "$appimage" --appimage-extract 'usr/share/applications/*.desktop' >/dev/null 2>&1 || true
+    if $extract_icon; then
+      "$appimage" --appimage-extract '.DirIcon' >/dev/null 2>&1 || true
+      "$appimage" --appimage-extract '*.png' >/dev/null 2>&1 || true
+      "$appimage" --appimage-extract '*.svg' >/dev/null 2>&1 || true
+      "$appimage" --appimage-extract 'usr/share/icons/*' >/dev/null 2>&1 || true
+      "$appimage" --appimage-extract 'usr/share/pixmaps/*' >/dev/null 2>&1 || true
+    fi
+  )
+
+  local root="$tmpdir/squashfs-root"
+  local internal_desktop=""
+  local internal_wmclass="" internal_exec="" internal_icon=""
+  local internal_desktop_id=""
+
+  if [[ -d "$root" ]]; then
+    # Prefer top-level .desktop file, then usr/share/applications/*.desktop
+    internal_desktop=$(find "$root" -maxdepth 1 -name '*.desktop' -type f 2>/dev/null | head -n 1 || true)
+    if [[ -z "$internal_desktop" ]]; then
+      internal_desktop=$(find "$root/usr/share/applications" -maxdepth 2 -name '*.desktop' -type f 2>/dev/null | head -n 1 || true)
+    fi
+
+    if [[ -n "$internal_desktop" && -f "$internal_desktop" ]]; then
+      internal_desktop_id=$(basename "$internal_desktop" .desktop)
+      # Read only [Desktop Entry] section before any [Desktop Action ...]
+      local section
+      section=$(awk '
+        /^\[Desktop Entry\]/ { in_entry=1; next }
+        /^\[/ && in_entry { exit }
+        in_entry { print }
+      ' "$internal_desktop")
+
+      internal_wmclass=$(printf '%s\n' "$section" | sed -n 's/^StartupWMClass=//p' | head -n 1 | tr -d '\r')
+      internal_icon=$(printf '%s\n' "$section" | sed -n 's/^Icon=//p' | head -n 1 | tr -d '\r')
+      EXTRACTED_CATEGORIES=$(printf '%s\n' "$section" | sed -n 's/^Categories=//p' | head -n 1 | tr -d '\r')
+      EXTRACTED_COMMENT=$(printf '%s\n' "$section" | sed -n 's/^Comment=//p' | head -n 1 | tr -d '\r')
+
+      local raw_exec
+      raw_exec=$(printf '%s\n' "$section" | sed -n 's/^Exec=//p' | head -n 1 | tr -d '\r')
+      if [[ -n "$raw_exec" ]]; then
+        # Strip leading env VAR=VAL prefixes and quotes, grab command basename
+        local cmd
+        cmd=$(printf '%s' "$raw_exec" | sed -E 's/^env[[:space:]]+([^[:space:]]+=[^[:space:]]+[[:space:]]+)*//' | awk '{print $1}')
+        cmd="${cmd//\"/}"
+        cmd="${cmd//\'/}"
+        internal_exec=$(basename "$cmd" 2>/dev/null || true)
+      fi
+    fi
+
+    # Resolve StartupWMClass cleanly
+    if [[ -n "$internal_wmclass" ]]; then
+      EXTRACTED_WMCLASS="$internal_wmclass"
+    elif [[ -n "$internal_exec" && ! "${internal_exec,,}" =~ ^(apprun|env|sh|bash|python|python3)$ ]]; then
+      EXTRACTED_WMCLASS="$internal_exec"
+    elif [[ -n "$internal_desktop_id" && ! "${internal_desktop_id,,}" =~ ^(app|application|apprun)$ ]]; then
+      EXTRACTED_WMCLASS="$internal_desktop_id"
+    else
+      EXTRACTED_WMCLASS="$name"
+    fi
+
+    # Extract icon if requested
+    if $extract_icon; then
+      local icon_src=""
+
+      # If .DirIcon is a symlink whose target wasn't extracted, pull its target
+      if [[ -L "$root/.DirIcon" && ! -e "$root/.DirIcon" ]]; then
+        local diricon_target
+        diricon_target=$(readlink "$root/.DirIcon" 2>/dev/null || true)
+        diricon_target="${diricon_target#./}"
+        if [[ -n "$diricon_target" ]]; then
+          (cd "$tmpdir" && "$appimage" --appimage-extract "$diricon_target" >/dev/null 2>&1 || true)
+        fi
+      fi
+
+      # 1. Match Icon= name from internal .desktop
+      if [[ -n "$internal_icon" ]]; then
+        for ext in svg png xpm; do
+          if [[ -f "$root/${internal_icon}.${ext}" ]]; then
+            icon_src="$root/${internal_icon}.${ext}"; break
+          fi
+        done
+        if [[ -z "$icon_src" && -d "$root/usr/share/icons" ]]; then
+          for size in scalable 512x512 256x256 128x128 64x64; do
+            for ext in svg png; do
+              local cand="$root/usr/share/icons/hicolor/$size/apps/${internal_icon}.${ext}"
+              if [[ -f "$cand" ]]; then
+                icon_src="$cand"; break 2
+              fi
+            done
+          done
+        fi
+        if [[ -z "$icon_src" ]]; then
+          icon_src=$(find "$root" \( -name "${internal_icon}.svg" -o -name "${internal_icon}.png" \) \( -type f -o -type l \) 2>/dev/null | head -n 1 || true)
+        fi
+      fi
+
+      # 2. .DirIcon
+      if [[ -z "$icon_src" && -e "$root/.DirIcon" ]]; then
+        icon_src=$(readlink -f "$root/.DirIcon" 2>/dev/null || echo "$root/.DirIcon")
+      fi
+
+      # 3. Top-level .png or .svg
+      if [[ -z "$icon_src" ]]; then
+        icon_src=$(find "$root" -maxdepth 1 \( -name '*.png' -o -name '*.svg' \) \( -type f -o -type l \) 2>/dev/null | head -n 1 || true)
+      fi
+
+      # 4. usr/share/icons or pixmaps (prefer svg or high-res png)
+      if [[ -z "$icon_src" && -d "$root/usr/share" ]]; then
+        icon_src=$(find "$root/usr/share" \( -name '*.svg' -o -name '*.png' \) -type f 2>/dev/null | sort -r | head -n 1 || true)
+      fi
+
+      if [[ -n "$icon_src" && -f "$icon_src" ]]; then
+        local ext target_dir
+        ext=$(detect_icon_ext "$icon_src")
+        if [[ "$ext" == "svg" ]]; then
+          target_dir="$scalable_dir"
+        else
+          target_dir="$ICON_DIR"
+        fi
+        mkdir -p "$target_dir"
+        # Clean previous icons with other extensions for this app name
+        rm -f "${ICON_DIR}/${name}".{png,svg,xpm} "${scalable_dir}/${name}".{png,svg,xpm} 2>/dev/null || true
+        cp "$icon_src" "${target_dir}/${name}.${ext}"
+        EXTRACTED_ICON="${target_dir}/${name}.${ext}"
+      fi
+    fi
+  fi
+
   rm -rf "$tmpdir"
-  return 1
 }
 
 # ── Parse Args ───────────────────────────────────────────────────────────────
 APPIMAGE_FILE=""
 APP_NAME=""
 CUSTOM_ICON=""
+CUSTOM_WMCLASS=""
 CREATE_DESKTOP=true
 CREATE_SYMLINK=true
+AUTO_YES=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help)       usage; exit 0 ;;
-    -n|--name)       APP_NAME="$2"; shift 2 ;;
-    -i|--icon)       CUSTOM_ICON="$2"; shift 2 ;;
+    -n|--name)       [[ $# -ge 2 ]] || error "Missing value for $1"; APP_NAME="$2"; shift 2 ;;
+    -i|--icon)       [[ $# -ge 2 ]] || error "Missing value for $1"; CUSTOM_ICON="$2"; shift 2 ;;
+    -w|--wmclass)    [[ $# -ge 2 ]] || error "Missing value for $1"; CUSTOM_WMCLASS="$2"; shift 2 ;;
     --no-desktop)    CREATE_DESKTOP=false; shift ;;
     --no-symlink)    CREATE_SYMLINK=false; shift ;;
+    -y|--yes)        AUTO_YES=true; shift ;;
     -*)              error "Unknown option: $1" ;;
     *)
       if [[ -z "$APPIMAGE_FILE" ]]; then
@@ -88,76 +335,132 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ -z "$APPIMAGE_FILE" ]] && { usage; exit 1; }
+# ── Interactive Mode (Drag & Drop) ───────────────────────────────────────────
+INTERACTIVE=false
+if [[ -z "$APPIMAGE_FILE" ]]; then
+  if [[ ! -t 0 ]]; then
+    usage
+    exit 1
+  fi
+  INTERACTIVE=true
+  echo -e "${BOLD}install-appimage${RESET} ${DIM}— interactive mode${RESET}"
+  echo ""
+  read -r -e -p "Drag & drop .AppImage file here (or type path): " raw_input
+  [[ -z "${raw_input// }" ]] && error "No file provided."
+  APPIMAGE_FILE=$(normalize_dropped_path "$raw_input")
+else
+  APPIMAGE_FILE=$(normalize_dropped_path "$APPIMAGE_FILE")
+fi
+
 [[ -f "$APPIMAGE_FILE" ]] || error "File not found: $APPIMAGE_FILE"
 
-# ── Derive name ───────────────────────────────────────────────────────────────
-basename_raw=$(basename "$APPIMAGE_FILE")
-if [[ -z "$APP_NAME" ]]; then
-  APP_NAME="${basename_raw%.AppImage}"
-  APP_NAME="${APP_NAME%.appimage}"
-  APP_NAME=$(echo "$APP_NAME" | tr '[:upper:]' '[:lower:]' | tr ' _' '-')
+if [[ -n "$CUSTOM_ICON" ]]; then
+  CUSTOM_ICON=$(normalize_dropped_path "$CUSTOM_ICON")
+  [[ -f "$CUSTOM_ICON" ]] || error "Icon file not found: $CUSTOM_ICON"
+fi
+
+# ── Derive short front name ──────────────────────────────────────────────────
+if [[ -n "$APP_NAME" ]]; then
+  APP_NAME=$(normalize_custom_name "$APP_NAME")
+else
+  DEFAULT_NAME=$(derive_short_name "$APPIMAGE_FILE")
+  if $INTERACTIVE; then
+    read -r -p "App name [${DEFAULT_NAME}]: " custom_name_input
+    if [[ -n "${custom_name_input// }" ]]; then
+      APP_NAME=$(normalize_custom_name "$custom_name_input")
+    else
+      APP_NAME="$DEFAULT_NAME"
+    fi
+  else
+    APP_NAME="$DEFAULT_NAME"
+  fi
+fi
+
+[[ -n "$APP_NAME" ]] || error "Could not derive a valid app name from: $APPIMAGE_FILE"
+
+DEST="${INSTALL_DIR}/${APP_NAME}.AppImage"
+if [[ -f "$DEST" ]] && ! $AUTO_YES && [[ -t 0 ]]; then
+  warn "'${APP_NAME}' is already installed at $DEST."
+  read -r -p "Overwrite/update it? [Y/n] " reply
+  if [[ -n "$reply" && ! "${reply,,}" =~ ^y(es)?$ ]]; then
+    info "Aborted."
+    exit 0
+  fi
 fi
 
 info "Installing ${BOLD}${APP_NAME}${RESET}…"
 
-# ── Create dirs ───────────────────────────────────────────────────────────────
+# ── Create dirs & Copy AppImage ──────────────────────────────────────────────
 mkdir -p "$INSTALL_DIR" "$BIN_DIR" "$DESKTOP_DIR" "$ICON_DIR"
 
-# ── Copy AppImage ─────────────────────────────────────────────────────────────
-DEST="${INSTALL_DIR}/${APP_NAME}.AppImage"
-if [[ -f "$DEST" ]]; then
-  warn "AppImage already exists at $DEST — overwriting."
-fi
 cp "$APPIMAGE_FILE" "$DEST"
 chmod +x "$DEST"
 success "AppImage copied → $DEST"
 
-# ── Symlink ───────────────────────────────────────────────────────────────────
+# ── Symlink ──────────────────────────────────────────────────────────────────
 if $CREATE_SYMLINK; then
   ln -sf "$DEST" "${BIN_DIR}/${APP_NAME}"
-  success "Symlink created → ${BIN_DIR}/${APP_NAME}"
+  success "Binary symlink  → ${BIN_DIR}/${APP_NAME}"
 fi
 
-# ── Icon ──────────────────────────────────────────────────────────────────────
-ICON_PATH=""
+# ── Extract icon & metadata (.desktop StartupWMClass, Categories, etc.) ──────
 if [[ -n "$CUSTOM_ICON" ]]; then
-  ext="${CUSTOM_ICON##*.}"
-  cp "$CUSTOM_ICON" "${ICON_DIR}/${APP_NAME}.${ext}"
-  ICON_PATH="${ICON_DIR}/${APP_NAME}.${ext}"
-  success "Icon copied → $ICON_PATH"
+  extract_from_appimage "$DEST" "$APP_NAME" false
+  ext=$(detect_icon_ext "$CUSTOM_ICON")
+  scalable_dir=$(get_scalable_icon_dir)
+  if [[ "$ext" == "svg" ]]; then
+    target_dir="$scalable_dir"
+  else
+    target_dir="$ICON_DIR"
+  fi
+  mkdir -p "$target_dir"
+  rm -f "${ICON_DIR}/${APP_NAME}".{png,svg,xpm} "${scalable_dir}/${APP_NAME}".{png,svg,xpm} 2>/dev/null || true
+  cp "$CUSTOM_ICON" "${target_dir}/${APP_NAME}.${ext}"
+  ICON_PATH="${target_dir}/${APP_NAME}.${ext}"
+  success "Icon copied     → $ICON_PATH"
 else
-  set +e
-  ICON_PATH=$(extract_icon_from_appimage "$DEST" "$APP_NAME" 2>/dev/null)
-  set -e
+  extract_from_appimage "$DEST" "$APP_NAME" true
+  ICON_PATH="$EXTRACTED_ICON"
   if [[ -n "$ICON_PATH" ]]; then
-    success "Icon extracted → $ICON_PATH"
+    success "Icon extracted  → $ICON_PATH"
   else
     warn "Could not extract icon — .desktop entry will use a generic icon."
     ICON_PATH="application-x-executable"
   fi
 fi
 
-# ── .desktop entry ────────────────────────────────────────────────────────────
+# Refresh icon theme cache if present
+hicolor_root="${ICON_DIR%/*/apps}"
+if [[ -d "$hicolor_root" ]] && command -v gtk-update-icon-cache &>/dev/null; then
+  gtk-update-icon-cache -f -t "$hicolor_root" >/dev/null 2>&1 || true
+fi
+
+# ── .desktop entry ───────────────────────────────────────────────────────────
 if $CREATE_DESKTOP; then
-  DISPLAY_NAME=$(echo "$APP_NAME" | sed 's/-/ /g' | awk '{for(i=1;i<=NF;i++) $i=toupper(substr($i,1,1)) substr($i,2); print}')
+  DISPLAY_NAME=$(printf '%s' "$APP_NAME" | sed 's/-/ /g' | awk '{for(i=1;i<=NF;i++) $i=toupper(substr($i,1,1)) substr($i,2); print}')
+  WM_CLASS="${CUSTOM_WMCLASS:-${EXTRACTED_WMCLASS:-$APP_NAME}}"
+  CATEGORIES="${EXTRACTED_CATEGORIES:-Utility;}"
+  COMMENT="${EXTRACTED_COMMENT:-Installed via appimage-manager}"
+  EXEC_CMD="$DEST"
+  [[ "$EXEC_CMD" == *" "* ]] && EXEC_CMD="\"${EXEC_CMD}\""
+
   DESKTOP_FILE="${DESKTOP_DIR}/${APP_NAME}.desktop"
   cat > "$DESKTOP_FILE" <<EOF
 [Desktop Entry]
 Name=${DISPLAY_NAME}
-Exec=${DEST} %U
+Exec=${EXEC_CMD} %U
 Icon=${ICON_PATH}
 Type=Application
-Categories=Utility;
-Comment=Installed via appimage-manager
+Categories=${CATEGORIES}
+Comment=${COMMENT}
 Terminal=false
-StartupWMClass=${APP_NAME}
+StartupNotify=true
+StartupWMClass=${WM_CLASS}
 EOF
   chmod +x "$DESKTOP_FILE"
-  # Update desktop database if available
   command -v update-desktop-database &>/dev/null && \
     update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
-  success ".desktop entry  → $DESKTOP_FILE"
+  success ".desktop entry  → $DESKTOP_FILE (WMClass: ${WM_CLASS})"
 fi
 
 echo ""
