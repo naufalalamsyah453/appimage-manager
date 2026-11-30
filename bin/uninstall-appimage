@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# uninstall-appimage - Remove an installed AppImage from the system
+# Usage: uninstall-appimage <app-name>
+# Part of appimage-manager — https://github.com/naufalalamsyah453/appimage-manager
+
+set -euo pipefail
+
+# ── Colors ──────────────────────────────────────────────────────────────────
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
+CYAN='\033[0;36m'; BOLD='\033[1m'; RESET='\033[0m'
+
+# ── Defaults ─────────────────────────────────────────────────────────────────
+INSTALL_DIR="${APPIMAGE_INSTALL_DIR:-$HOME/.local/share/appimages}"
+BIN_DIR="${APPIMAGE_BIN_DIR:-$HOME/.local/bin}"
+DESKTOP_DIR="${APPIMAGE_DESKTOP_DIR:-$HOME/.local/share/applications}"
+ICON_DIR="${APPIMAGE_ICON_DIR:-$HOME/.local/share/icons/hicolor/256x256/apps}"
+
+# ── Helpers ──────────────────────────────────────────────────────────────────
+info()    { echo -e "${CYAN}[info]${RESET} $*"; }
+success() { echo -e "${GREEN}[ok]${RESET}   $*"; }
+warn()    { echo -e "${YELLOW}[warn]${RESET} $*"; }
+error()   { echo -e "${RED}[error]${RESET} $*" >&2; exit 1; }
+
+usage() {
+  cat <<EOF
+${BOLD}uninstall-appimage${RESET} — Remove an installed AppImage from the system
+
+${BOLD}Usage:${RESET}
+  uninstall-appimage <app-name> [options]
+  uninstall-appimage --list
+
+${BOLD}Options:${RESET}
+  -l, --list    List all installed AppImages
+  -y, --yes     Skip confirmation prompt
+  -h, --help    Show this help
+EOF
+}
+
+list_installed() {
+  if [[ ! -d "$INSTALL_DIR" ]] || [[ -z "$(ls -A "$INSTALL_DIR" 2>/dev/null)" ]]; then
+    warn "No AppImages installed in $INSTALL_DIR"
+    exit 0
+  fi
+  echo -e "${BOLD}Installed AppImages:${RESET}"
+  for f in "$INSTALL_DIR"/*.AppImage "$INSTALL_DIR"/*.appimage; do
+    [[ -f "$f" ]] || continue
+    name=$(basename "$f")
+    name="${name%.AppImage}"
+    name="${name%.appimage}"
+    echo "  • $name"
+  done
+}
+
+# ── Parse Args ───────────────────────────────────────────────────────────────
+APP_NAME=""
+SKIP_CONFIRM=false
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)       usage; exit 0 ;;
+    -l|--list)       list_installed; exit 0 ;;
+    -y|--yes)        SKIP_CONFIRM=true; shift ;;
+    -*)              error "Unknown option: $1" ;;
+    *)
+      if [[ -z "$APP_NAME" ]]; then
+        APP_NAME="$1"; shift
+      else
+        error "Unexpected argument: $1"
+      fi
+      ;;
+  esac
+done
+
+[[ -z "$APP_NAME" ]] && { usage; exit 1; }
+
+# Normalize name
+APP_NAME=$(echo "$APP_NAME" | tr '[:upper:]' '[:lower:]' | tr ' _' '-')
+
+# ── Locate files ──────────────────────────────────────────────────────────────
+APPIMAGE_PATH=""
+for ext in AppImage appimage; do
+  [[ -f "${INSTALL_DIR}/${APP_NAME}.${ext}" ]] && \
+    APPIMAGE_PATH="${INSTALL_DIR}/${APP_NAME}.${ext}" && break
+done
+
+SYMLINK_PATH="${BIN_DIR}/${APP_NAME}"
+DESKTOP_PATH="${DESKTOP_DIR}/${APP_NAME}.desktop"
+
+if [[ -z "$APPIMAGE_PATH" ]] && [[ ! -L "$SYMLINK_PATH" ]] && [[ ! -f "$DESKTOP_PATH" ]]; then
+  error "No installation found for '${APP_NAME}'. Use --list to see installed apps."
+fi
+
+# ── Confirm ───────────────────────────────────────────────────────────────────
+if ! $SKIP_CONFIRM; then
+  echo -e "${YELLOW}The following files will be removed:${RESET}"
+  [[ -n "$APPIMAGE_PATH" ]]      && echo "  $APPIMAGE_PATH"
+  [[ -L "$SYMLINK_PATH" ]]       && echo "  $SYMLINK_PATH"
+  [[ -f "$DESKTOP_PATH" ]]       && echo "  $DESKTOP_PATH"
+  for f in "${ICON_DIR}/${APP_NAME}".*; do
+    [[ -f "$f" ]] && echo "  $f"
+  done
+  echo ""
+  read -r -p "Continue? [y/N] " reply
+  [[ "${reply,,}" == "y" ]] || { info "Aborted."; exit 0; }
+fi
+
+# ── Remove files ──────────────────────────────────────────────────────────────
+removed=0
+
+if [[ -n "$APPIMAGE_PATH" ]]; then
+  rm -f "$APPIMAGE_PATH"
+  success "Removed AppImage   → $APPIMAGE_PATH"
+  ((removed++))
+fi
+
+if [[ -L "$SYMLINK_PATH" ]]; then
+  rm -f "$SYMLINK_PATH"
+  success "Removed symlink    → $SYMLINK_PATH"
+  ((removed++))
+fi
+
+if [[ -f "$DESKTOP_PATH" ]]; then
+  rm -f "$DESKTOP_PATH"
+  command -v update-desktop-database &>/dev/null && \
+    update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
+  success "Removed .desktop   → $DESKTOP_PATH"
+  ((removed++))
+fi
+
+for f in "${ICON_DIR}/${APP_NAME}".*; do
+  if [[ -f "$f" ]]; then
+    rm -f "$f"
+    success "Removed icon       → $f"
+    ((removed++))
+  fi
+done
+
+echo ""
+if [[ $removed -gt 0 ]]; then
+  echo -e "${GREEN}${BOLD}✓ ${APP_NAME} uninstalled successfully!${RESET}"
+else
+  warn "Nothing was removed."
+fi

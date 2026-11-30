@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# update-appimage - Update an installed AppImage to its latest version
+# Usage: update-appimage [app-name] [--all]
+# Part of appimage-manager — https://github.com/naufalalamsyah453/appimage-manager
+
+set -euo pipefail
+
+# ── Colors ──────────────────────────────────────────────────────────────────
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
+CYAN='\033[0;36m'; BOLD='\033[1m'; RESET='\033[0m'
+
+# ── Defaults ─────────────────────────────────────────────────────────────────
+INSTALL_DIR="${APPIMAGE_INSTALL_DIR:-$HOME/.local/share/appimages}"
+BIN_DIR="${APPIMAGE_BIN_DIR:-$HOME/.local/bin}"
+DESKTOP_DIR="${APPIMAGE_DESKTOP_DIR:-$HOME/.local/share/applications}"
+ICON_DIR="${APPIMAGE_ICON_DIR:-$HOME/.local/share/icons/hicolor/256x256/apps}"
+
+# ── Helpers ──────────────────────────────────────────────────────────────────
+info()    { echo -e "${CYAN}[info]${RESET} $*"; }
+success() { echo -e "${GREEN}[ok]${RESET}   $*"; }
+warn()    { echo -e "${YELLOW}[warn]${RESET} $*"; }
+error()   { echo -e "${RED}[error]${RESET} $*" >&2; exit 1; }
+
+usage() {
+  cat <<EOF
+${BOLD}update-appimage${RESET} — Update installed AppImages using appimageupdatetool or a URL
+
+${BOLD}Usage:${RESET}
+  update-appimage <app-name>              Update specific app (uses embedded update info)
+  update-appimage --all                   Update all installed AppImages
+  update-appimage <app-name> --url <url>  Replace AppImage from a direct download URL
+
+${BOLD}Options:${RESET}
+  -a, --all            Update all installed AppImages
+  -u, --url <url>      Download replacement from this URL
+  -b, --backup         Keep a .bak backup of the previous version
+  -h, --help           Show this help
+
+${BOLD}Requirements:${RESET}
+  For embedded updates: appimageupdatetool must be installed (or in PATH)
+  For URL updates: curl or wget
+
+${BOLD}Environment Variables:${RESET}
+  APPIMAGE_INSTALL_DIR  Where AppImages are stored  (default: ~/.local/share/appimages)
+  APPIMAGE_BIN_DIR      Where symlinks are created  (default: ~/.local/bin)
+EOF
+}
+
+# ── Check update tool ─────────────────────────────────────────────────────────
+find_update_tool() {
+  # 1. appimageupdatetool in PATH
+  if command -v appimageupdatetool &>/dev/null; then
+    echo "appimageupdatetool"; return 0
+  fi
+  # 2. AppImageUpdate AppImage in INSTALL_DIR
+  for f in "$INSTALL_DIR"/AppImageUpdate*.AppImage "$INSTALL_DIR"/appimageupdatetool*.AppImage; do
+    [[ -x "$f" ]] && { echo "$f"; return 0; }
+  done
+  return 1
+}
+
+download_file() {
+  local url="$1" dest="$2"
+  if command -v curl &>/dev/null; then
+    curl -fsSL --progress-bar -o "$dest" "$url"
+  elif command -v wget &>/dev/null; then
+    wget -q --show-progress -O "$dest" "$url"
+  else
+    error "Neither curl nor wget found. Please install one."
+  fi
+}
+
+update_one() {
+  local app_name="$1"
+  local url_override="${2:-}"
+
+  # Locate AppImage
+  local appimage_path=""
+  for ext in AppImage appimage; do
+    [[ -f "${INSTALL_DIR}/${app_name}.${ext}" ]] && \
+      appimage_path="${INSTALL_DIR}/${app_name}.${ext}" && break
+  done
+  [[ -z "$appimage_path" ]] && { warn "Not installed: $app_name"; return 1; }
+
+  info "Updating ${BOLD}${app_name}${RESET}…"
+
+  if [[ -n "$url_override" ]]; then
+    # ── URL-based update ──────────────────────────────────────────────────
+    local tmpfile; tmpfile=$(mktemp --suffix=".AppImage")
+    info "Downloading from $url_override"
+    download_file "$url_override" "$tmpfile"
+    chmod +x "$tmpfile"
+
+    if $DO_BACKUP; then
+      cp "$appimage_path" "${appimage_path}.bak"
+      info "Backup saved → ${appimage_path}.bak"
+    fi
+
+    mv "$tmpfile" "$appimage_path"
+    chmod +x "$appimage_path"
+    success "Updated → $appimage_path"
+
+  else
+    # ── Embedded update (appimageupdatetool) ─────────────────────────────
+    local tool
+    if ! tool=$(find_update_tool); then
+      warn "appimageupdatetool not found. Skipping embedded update for $app_name."
+      warn "Install it: https://github.com/AppImageCommunity/AppImageUpdate/releases"
+      return 1
+    fi
+
+    if $DO_BACKUP; then
+      cp "$appimage_path" "${appimage_path}.bak"
+      info "Backup saved → ${appimage_path}.bak"
+    fi
+
+    if "$tool" "$appimage_path"; then
+      success "Updated $app_name via embedded update info"
+    else
+      local exit_code=$?
+      if [[ $exit_code -eq 1 ]]; then
+        info "$app_name is already up to date."
+      else
+        warn "appimageupdatetool exited with code $exit_code for $app_name"
+        return 1
+      fi
+    fi
+  fi
+
+  # ── Refresh symlink ───────────────────────────────────────────────────────
+  local symlink="${BIN_DIR}/${app_name}"
+  if [[ -L "$symlink" ]]; then
+    ln -sf "$appimage_path" "$symlink"
+    success "Symlink refreshed → $symlink"
+  fi
+
+  return 0
+}
+
+# ── Parse Args ───────────────────────────────────────────────────────────────
+APP_NAME=""
+UPDATE_ALL=false
+URL_OVERRIDE=""
+DO_BACKUP=false
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)      usage; exit 0 ;;
+    -a|--all)       UPDATE_ALL=true; shift ;;
+    -u|--url)       URL_OVERRIDE="$2"; shift 2 ;;
+    -b|--backup)    DO_BACKUP=true; shift ;;
+    -*)             error "Unknown option: $1" ;;
+    *)
+      if [[ -z "$APP_NAME" ]]; then
+        APP_NAME="$1"; shift
+      else
+        error "Unexpected argument: $1"
+      fi
+      ;;
+  esac
+done
+
+# ── Run ───────────────────────────────────────────────────────────────────────
+if $UPDATE_ALL; then
+  if [[ ! -d "$INSTALL_DIR" ]] || [[ -z "$(ls -A "$INSTALL_DIR" 2>/dev/null)" ]]; then
+    warn "No AppImages installed in $INSTALL_DIR"
+    exit 0
+  fi
+
+  FAILED=0
+  UPDATED=0
+  for f in "$INSTALL_DIR"/*.AppImage "$INSTALL_DIR"/*.appimage; do
+    [[ -f "$f" ]] || continue
+    name=$(basename "$f")
+    name="${name%.AppImage}"
+    name="${name%.appimage}"
+    if update_one "$name" ""; then
+      ((UPDATED++)) || true
+    else
+      ((FAILED++)) || true
+    fi
+    echo ""
+  done
+
+  echo -e "${BOLD}Summary:${RESET} $UPDATED updated, $FAILED failed."
+  [[ $FAILED -gt 0 ]] && exit 1 || exit 0
+
+elif [[ -n "$APP_NAME" ]]; then
+  APP_NAME=$(echo "$APP_NAME" | tr '[:upper:]' '[:lower:]' | tr ' _' '-')
+  update_one "$APP_NAME" "$URL_OVERRIDE"
+  echo ""
+  echo -e "${GREEN}${BOLD}✓ Done!${RESET}"
+
+else
+  usage
+  exit 1
+fi
