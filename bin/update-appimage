@@ -474,6 +474,7 @@ download_file() {
 update_from_local_file() {
   local new_file="$1"
   local target_override="${2:-}"
+  local keep_target_name="${3:-false}"
 
   new_file=$(normalize_dropped_path "$new_file")
   [[ -f "$new_file" ]] || error "File not found: $new_file"
@@ -482,11 +483,15 @@ update_from_local_file() {
   short_name=$(derive_short_name "$new_file")
 
   if [[ -n "$target_override" ]]; then
-    target_override=$(normalize_name "$target_override")
     if target_name=$(resolve_installed_name "$target_override"); then
       :
     else
-      error "Installed app not found: $target_override"
+      target_override=$(normalize_name "$target_override")
+      if target_name=$(resolve_installed_name "$target_override"); then
+        :
+      else
+        error "Installed app not found: $target_override"
+      fi
     fi
   else
     if target_name=$(resolve_installed_name "$short_name"); then
@@ -519,9 +524,9 @@ update_from_local_file() {
   local old_appimage_path
   old_appimage_path=$(find_appimage_path "$target_name") || error "AppImage missing for $target_name"
 
-  # If old installation used a long versioned name (e.g. savage-wind-0.7.0-...), migrate cleanly to short front name
+  # Migrate old long versioned names (e.g. zapfast-combined-x86-64 -> zapfast) unless -n/--name was forced
   local final_name="$target_name"
-  if [[ -z "$target_override" && "$target_name" != "$short_name" ]]; then
+  if ! $keep_target_name && [[ "$target_name" != "$short_name" && "${target_name,,}" == "${short_name,,}-"* ]] && ! find_appimage_path "$short_name" >/dev/null 2>&1; then
     old_name="$target_name"
     final_name="$short_name"
     info "Migrating '${old_name}' → '${final_name}'…"
@@ -536,11 +541,18 @@ update_from_local_file() {
     info "Backup saved    → ${old_appimage_path}.bak"
   fi
 
-  # Avoid error if source and dest are the exact same file
+  # Atomic copy+rename in INSTALL_DIR so updating a currently running AppImage never fails with "Text file busy"
   if [[ "$(readlink -f "$new_file")" != "$(readlink -f "$dest_appimage" 2>/dev/null || true)" ]]; then
-    cp "$new_file" "$dest_appimage"
+    local tmp_dest
+    tmp_dest=$(mktemp "${INSTALL_DIR}/.tmp.XXXXXX")
+    trap 'rm -f "${tmp_dest:-}"' EXIT
+    cp "$new_file" "$tmp_dest"
+    chmod +x "$tmp_dest"
+    mv -f "$tmp_dest" "$dest_appimage"
+    trap - EXIT
+  else
+    chmod +x "$dest_appimage"
   fi
-  chmod +x "$dest_appimage"
 
   if [[ -n "$old_name" && "$old_appimage_path" != "$dest_appimage" ]]; then
     rm -f "$old_appimage_path"
@@ -567,7 +579,8 @@ update_one() {
   info "Updating ${BOLD}${app_name}${RESET}…"
 
   if [[ -n "$url_override" ]]; then
-    local tmpfile; tmpfile=$(mktemp --suffix=".AppImage")
+    local tmpfile; tmpfile=$(mktemp "${INSTALL_DIR}/.tmp.XXXXXX")
+    trap 'rm -f "${tmpfile:-}"' EXIT
     info "Downloading from $url_override"
     download_file "$url_override" "$tmpfile"
     chmod +x "$tmpfile"
@@ -577,7 +590,8 @@ update_one() {
       info "Backup saved    → ${appimage_path}.bak"
     fi
 
-    mv "$tmpfile" "$appimage_path"
+    mv -f "$tmpfile" "$appimage_path"
+    trap - EXIT
     chmod +x "$appimage_path"
     success "Updated         → $appimage_path"
     refresh_integration "$app_name" "$appimage_path"
@@ -669,16 +683,16 @@ if $UPDATE_ALL; then
   run_update_all
 
 elif [[ -n "$FILE_OVERRIDE" ]]; then
-  update_from_local_file "$FILE_OVERRIDE" "${APP_NAME:-$ARG1}"
+  update_from_local_file "$FILE_OVERRIDE" "${APP_NAME:-$ARG1}" "$([[ -n "$APP_NAME" ]] && echo true || echo false)"
   echo ""
   echo -e "${GREEN}${BOLD}✓ Done!${RESET}"
 
 elif [[ -n "$ARG1" && -n "$ARG2" ]]; then
   # Both <app-name> and <file.AppImage> provided
   if is_appimage_input "$ARG2"; then
-    update_from_local_file "$ARG2" "$ARG1"
+    update_from_local_file "$ARG2" "$ARG1" "$([[ -n "$APP_NAME" ]] && echo true || echo false)"
   elif is_appimage_input "$ARG1"; then
-    update_from_local_file "$ARG1" "$ARG2"
+    update_from_local_file "$ARG1" "$ARG2" "$([[ -n "$APP_NAME" ]] && echo true || echo false)"
   else
     error "Expected a .AppImage file among arguments: '$ARG1' '$ARG2'"
   fi
@@ -687,16 +701,15 @@ elif [[ -n "$ARG1" && -n "$ARG2" ]]; then
 
 elif [[ -n "$ARG1" ]]; then
   if is_appimage_input "$ARG1" && [[ -z "$URL_OVERRIDE" ]]; then
-    update_from_local_file "$ARG1" "$APP_NAME"
+    update_from_local_file "$ARG1" "$APP_NAME" "$([[ -n "$APP_NAME" ]] && echo true || echo false)"
   else
-    target=$(normalize_name "${APP_NAME:-$ARG1}")
+    target="${APP_NAME:-$ARG1}"
     update_one "$target" "$URL_OVERRIDE"
   fi
   echo ""
   echo -e "${GREEN}${BOLD}✓ Done!${RESET}"
 
 elif [[ -n "$APP_NAME" ]]; then
-  APP_NAME=$(normalize_name "$APP_NAME")
   update_one "$APP_NAME" "$URL_OVERRIDE"
   echo ""
   echo -e "${GREEN}${BOLD}✓ Done!${RESET}"
@@ -746,8 +759,7 @@ else
       update_from_local_file "$src_input" "$selected"
     fi
   else
-    selected=$(normalize_name "$raw_choice")
-    resolved=$(resolve_installed_name "$selected") || error "Not installed: $selected"
+    resolved=$(resolve_installed_name "$raw_choice") || resolved=$(resolve_installed_name "$(normalize_name "$raw_choice")") || error "Not installed: $raw_choice"
     echo ""
     read -r -e -p "Drag & drop new .AppImage for '${resolved}', paste URL, or Enter for embedded updater: " src_input
     if [[ -z "${src_input// }" ]]; then

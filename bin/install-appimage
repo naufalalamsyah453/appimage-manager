@@ -390,11 +390,19 @@ fi
 
 info "Installing ${BOLD}${APP_NAME}${RESET}…"
 
-# ── Create dirs & Copy AppImage ──────────────────────────────────────────────
+# ── Create dirs & Copy AppImage (atomic replace avoids ETXTBSY if running) ───
 mkdir -p "$INSTALL_DIR" "$BIN_DIR" "$DESKTOP_DIR" "$ICON_DIR"
 
-cp "$APPIMAGE_FILE" "$DEST"
-chmod +x "$DEST"
+if [[ "$(readlink -f "$APPIMAGE_FILE")" != "$(readlink -f "$DEST" 2>/dev/null || true)" ]]; then
+  tmp_dest=$(mktemp "${INSTALL_DIR}/.tmp.XXXXXX")
+  trap 'rm -f "${tmp_dest:-}"' EXIT
+  cp "$APPIMAGE_FILE" "$tmp_dest"
+  chmod +x "$tmp_dest"
+  mv -f "$tmp_dest" "$DEST"
+  trap - EXIT
+else
+  chmod +x "$DEST"
+fi
 success "AppImage copied → $DEST"
 
 # ── Symlink ──────────────────────────────────────────────────────────────────

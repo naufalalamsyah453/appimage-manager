@@ -125,31 +125,40 @@ list_installed() {
 
 resolve_target_name() {
   local raw="$1"
-  local query
+  local query norm_query
   raw=$(normalize_dropped_path "$raw")
 
   if [[ "${raw,,}" == *.appimage || -f "$raw" ]]; then
     query=$(derive_short_name "$raw")
+    norm_query="$query"
   else
-    query=$(normalize_name "$raw")
+    query="$raw"
+    norm_query=$(normalize_name "$raw")
   fi
 
   get_installed_apps
 
-  # Exact match
-  for app in "${INSTALLED_APPS[@]}"; do
-    if [[ "${app,,}" == "${query,,}" ]]; then
-      echo "$app"
-      return 0
-    fi
+  # Exact match (raw first, then normalized)
+  for candidate in "$query" "$norm_query"; do
+    for app in "${INSTALLED_APPS[@]}"; do
+      if [[ "${app,,}" == "${candidate,,}" ]]; then
+        echo "$app"
+        return 0
+      fi
+    done
   done
 
-  # Prefix match
+  # Prefix match (raw first, then normalized)
   local matches=()
-  for app in "${INSTALLED_APPS[@]}"; do
-    if [[ "${app,,}" == "${query,,}"* ]]; then
-      matches+=("$app")
-    fi
+  for candidate in "$query" "$norm_query"; do
+    [[ -z "$candidate" ]] && continue
+    matches=()
+    for app in "${INSTALLED_APPS[@]}"; do
+      if [[ "${app,,}" == "${candidate,,}"* ]]; then
+        matches+=("$app")
+      fi
+    done
+    [[ ${#matches[@]} -gt 0 ]] && break
   done
 
   if [[ ${#matches[@]} -eq 1 ]]; then
@@ -170,7 +179,7 @@ resolve_target_name() {
     return 1
   fi
 
-  # Fallback to normalized query in case only leftover symlink/desktop exists
+  # Fallback to raw/normalized query in case only leftover symlink/desktop exists
   echo "$query"
 }
 
